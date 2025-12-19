@@ -1,35 +1,25 @@
 #!/usr/bin/php
 <?php
-require_once('path.inc');
-require_once('get_host_info.inc');
-require_once('rabbitMQLib.inc');
-
 require_once __DIR__ . '/vendor/autoload.php';
+require_once('config.php');
+require_once('mysqlconnect.php');
+require_once('logger.php'); 
 
 use PhpAmqpLib\Connection\AMQPStreamConnection;
 use PhpAmqpLib\Message\AMQPMessage;
 
-// Detect caller (IP or hostname)
-$client_ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+echo "Auth Worker Starting..." . PHP_EOL;
 
-// Database credentials
-$db_host = '127.0.0.1';
-$db_user = 'testuser';
-$db_pass = 'rv9991$#';
-$db_name = 'testdb';
-
-// Connect to MySQL
-$mydb = new mysqli($db_host, $db_user, $db_pass, $db_name);
+// Database connection check
 if ($mydb->connect_errno != 0) {
     echo "Failed to connect to database: " . $mydb->connect_error . PHP_EOL;
-    exit(0);
+    sendLog('AuthWorker', "Database Connection Failed: " . $mydb->connect_error, 'CRITICAL');
+    exit(1);
 }
-
-echo "Successfully connected to database as user: $db_user" . PHP_EOL;
 
 /*
 |--------------------------------------------------------------------------
-| Registration (with bcrypt)
+| Registration
 |--------------------------------------------------------------------------
 */
 function doRegister($username, $password, $email)
@@ -43,27 +33,28 @@ function doRegister($username, $password, $email)
 
     if ($stmt->num_rows > 0) {
         $stmt->close();
+        sendLog('AuthWorker', "Registration failed: User $username already exists", 'INFO');
         return ["returnCode" => 1, "message" => "Username already exists"];
     }
-
     $stmt->close();
 
     $hashed_password = password_hash($password, PASSWORD_BCRYPT);
-
     $stmt = $mydb->prepare("INSERT INTO users (username, password, email) VALUES(?, ?, ?)");
     $stmt->bind_param("sss", $username, $hashed_password, $email);
 
     if (!$stmt->execute()) {
+        sendLog('AuthWorker', "Registration DB Error: " . $stmt->error, 'ERROR');
         return ["returnCode" => 1, "message" => "Registration failed: " . $stmt->error];
     }
 
     $stmt->close();
+    sendLog('AuthWorker', "New user registered: $username", 'INFO');
     return ["returnCode" => 0, "message" => "Registration successful"];
 }
 
 /*
 |--------------------------------------------------------------------------
-| Login (with verify)
+| Login
 |--------------------------------------------------------------------------
 */
 function doLogin($username, $password)
@@ -78,28 +69,30 @@ function doLogin($username, $password)
     $stmt->close();
 
     if (!$hashed_password) {
-	sendLog('AuthWorker', "Failed login attempt for user: $username", 'WARNING');
+        sendLog('AuthWorker', "Failed login: User $username not found", 'WARNING');
         return ["returnCode" => 1, "message" => "User not found"];
     }
 
     if (!password_verify($password, $hashed_password)) {
+        sendLog('AuthWorker', "Failed login: Invalid password for $username", 'WARNING');
         return ["returnCode" => 1, "message" => "Invalid password"];
     }
 
+    // Session Creation
     $session_id = bin2hex(random_bytes(16));
     $auth_token = bin2hex(random_bytes(32));
     $expiration = date('Y-m-d H:i:s', time() + 3600);
 
-    $stmt = $mydb->prepare("
-        INSERT INTO user_cookies(session_id, username, auth_token, expiration_time)
-        VALUES(?, ?, ?, ?)
-    ");
+    $stmt = $mydb->prepare("INSERT INTO user_cookies(session_id, username, auth_token, expiration_time) VALUES(?, ?, ?, ?)");
     $stmt->bind_param("ssss", $session_id, $username, $auth_token, $expiration);
 
     if (!$stmt->execute()) {
-        return ["returnCode" => 1, "message" => "Failed to create session: " . $stmt->error];
+        sendLog('AuthWorker', "Session DB Error: " . $stmt->error, 'ERROR');
+        return ["returnCode" => 1, "message" => "Failed to create session"];
     }
     $stmt->close();
+
+    sendLog('AuthWorker', "User $username logged in successfully.", 'INFO');
 
     return [
         "returnCode" => 0,
@@ -110,7 +103,6 @@ function doLogin($username, $password)
             "expires" => $expiration
         ]
     ];
-    sendLog('AuthWorker', "User $username logged in successfully.", 'INFO');
 }
 
 /*
@@ -122,11 +114,7 @@ function doValidate($sessionId, $authToken)
 {
     global $mydb;
 
-    $stmt = $mydb->prepare("
-        SELECT username
-        FROM user_cookies
-        WHERE session_id = ? AND auth_token = ? AND expiration_time > NOW()
-    ");
+    $stmt = $mydb->prepare("SELECT username FROM user_cookies WHERE session_id = ? AND auth_token = ? AND expiration_time > NOW()");
     $stmt->bind_param("ss", $sessionId, $authToken);
     $stmt->execute();
     $stmt->store_result();
@@ -134,27 +122,16 @@ function doValidate($sessionId, $authToken)
     $isValid = $stmt->num_rows > 0;
     $stmt->close();
 
-    if ($isValid) {
-        return ["returnCode" => 0, "message" => "Valid session"];
-    } else {
-        return ["returnCode" => 1, "message" => "Invalid session"];
-    }
+    return $isValid ? ["returnCode" => 0, "message" => "Valid session"] 
+                    : ["returnCode" => 1, "message" => "Invalid session"];
 }
 
-/*
-|--------------------------------------------------------------------------
-| Request Processor
-|--------------------------------------------------------------------------
-*/
 function requestProcessor($request)
 {
-    echo "Received request:" . PHP_EOL;
-    var_dump($request);
-
+    echo "Processing request: " . ($request['type'] ?? 'unknown') . PHP_EOL;
     if (!isset($request['type'])) {
         return ["returnCode" => 1, "message" => "No type provided"];
     }
-
     switch ($request['type']) {
         case "register":
             return doRegister($request['username'], $request['password'], $request['email']);
@@ -167,88 +144,48 @@ function requestProcessor($request)
     }
 }
 
-/*
-|--------------------------------------------------------------------------
-| RabbitMQ Worker Setup
-|--------------------------------------------------------------------------
-*/
-// 1. Load the INI file
+// RabbitMQ Setup
 $ini_file = "testRabbitMQ.ini";
 if (!file_exists($ini_file)) {
     die("Error: Configuration file '$ini_file' not found.\n");
 }
 $params = parse_ini_file($ini_file, true);
-
-// 2. Get the section you want (e.g., 'testServer' or 'sharedServer')
 $config = $params['testServer']; 
 
-$host = $config['BROKER_HOST'];
-$port = $config['BROKER_PORT'];
-$user = $config['USER'];
-$password = $config['PASSWORD'];
-$vhost = $config['VHOST'];
-$queue = $config['QUEUE']; // Make sure 'QUEUE' is defined in your INI!
-
 try {
-    $connection = new AMQPStreamConnection($host, $port, $user, $password, $vhost);
+    $connection = new AMQPStreamConnection($config['BROKER_HOST'], $config['BROKER_PORT'], $config['USER'], $config['PASSWORD'], $config['VHOST']);
     $channel = $connection->channel();
 } catch (\Exception $e) {
     echo "Failed to connect: " . $e->getMessage() . PHP_EOL;
     exit(1);
 }
 
-$channel->queue_declare($queue, false, true, false, false);
-echo "Connected to RabbitMQ Broker on vhost '{$vhost}'..." . PHP_EOL;
+$channel->queue_declare($config['QUEUE'], false, true, false, false);
+echo "Auth Worker Listening on {$config['QUEUE']}..." . PHP_EOL;
 
-/*
-|--------------------------------------------------------------------------
-| Consumer + RPC Reply Logic
-|--------------------------------------------------------------------------
-*/
 $callback = function(AMQPMessage $msg) use ($channel) {
-
-    echo "received message: " . $msg->body . PHP_EOL;
+    echo "Received: " . $msg->body . PHP_EOL;
     $data = json_decode($msg->body, true);
 
     if ($data) {
-
         $result = requestProcessor($data);
-        echo "processed message: " . json_encode($result) . PHP_EOL;
-
-        // *** Send Response Back to the Reply Queue ***
+        
         $responseMsg = new AMQPMessage(
             json_encode($result),
-            [
-                'correlation_id' => $msg->get('correlation_id')
-            ]
+            ['correlation_id' => $msg->get('correlation_id')]
         );
 
-        // Publish reply to client’s temporary callback queue
-        $channel->basic_publish(
-            $responseMsg,
-            '',
-            $msg->get('reply_to')
-        );
-
-    } else {
-        echo "invalid message" . PHP_EOL;
+        $channel->basic_publish($responseMsg, '', $msg->get('reply_to'));
     }
-
     $msg->ack();
 };
 
-$channel->basic_consume($queue, '', false, false, false, false, $callback);
-
-echo "Waiting for incoming RPC requests..." . PHP_EOL;
+$channel->basic_consume($config['QUEUE'], '', false, false, false, false, $callback);
 
 while ($channel->is_consuming()) {
     $channel->wait();
 }
 
-// graceful shutdown
-register_shutdown_function(function() use ($channel, $connection) {
-    $channel->close();
-    $connection->close();
-});
+$channel->close();
+$connection->close();
 ?>
-
